@@ -310,9 +310,9 @@ const $app = document.getElementById('app');
 /* ==========================================================
    ОБМЕН С СЕРВЕРОМ (Apps Script)
    ========================================================== */
-async function api(action, extra, loadingText){
+async function api(action, extra, loadingText, silent){
   if (!CONFIG.API_URL || CONFIG.API_URL.indexOf('ВСТАВЬТЕ') === 0) throw { code: 'ERR_CONFIG' };
-  showLoader(true, loadingText);
+  if (!silent) showLoader(true, loadingText);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), CONFIG.TIMEOUT_SEC * 1000);
   try {
@@ -322,14 +322,27 @@ async function api(action, extra, loadingText){
     if (!res.ok) throw { code: 'ERR_NET' };
     const j = await res.json();
     if (!j.ok) throw { code: j.error || 'ERR_DATA' };
+    if (['init', 'users', 'history', 'balance', 'report'].indexOf(action) < 0) cacheDrop();   // была запись — сохранённые история и остаток устарели
     return j.data;
   } catch (e) {
     if (e && e.code) throw e;
     throw { code: 'ERR_NET' };
   } finally {
     clearTimeout(timer);
-    showLoader(false);
+    if (!silent) showLoader(false);
   }
+}
+/* Быстрый старт (02.12.2026): справочники, остаток и история, сохранённые на этом телефоне, показываются сразу,
+   свежие данные подгружаются в фоне без окна «Загрузка». Запись операций — как раньше (с id против дублей). */
+function cacheGet(k){ try { const c = JSON.parse(load('c_' + k) || 'null'); return c && c.u === (S.user && S.user.name) ? c.d : null; } catch (e) { return null; } }
+function cachePut(k, d){ try { store('c_' + k, JSON.stringify({ u: S.user && S.user.name, d })); } catch (e) {} }
+function cacheDrop(){ try { Object.keys(localStorage).filter(k => k.indexOf('uchet_c_his_') === 0 || k === 'uchet_c_bal').forEach(k => localStorage.removeItem(k)); } catch (e) {} }
+function cacheClear(){ try { Object.keys(localStorage).filter(k => k.indexOf('uchet_c_') === 0).forEach(k => localStorage.removeItem(k)); } catch (e) {} }
+function todayTash(){ try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tashkent' }).format(new Date()); } catch (e) { return new Date().toISOString().slice(0, 10); } }
+function idle(){ const a = document.activeElement; return !(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) && document.getElementById('loader').hidden; }
+function bgBadErr(e){   // в фоне: неверный PIN — на вход; нет связи — молча остаёмся на сохранённом
+  if (e && (e.code === 'ERR_PIN' || e.code === 'ERR_NO_PIN' || e.code === 'ERR_USER' || e.code === 'ERR_LOCKED' || e.code === 'ERR_NEW_PIN')) { showError(e.code, start); return true; }
+  return false;
 }
 function showLoader(on, text){ document.getElementById('loader').hidden = !on; document.getElementById('loaderText').textContent = text || t('loading'); }
 function errText(code){ return t(code, { m: (S.ref && S.ref.cancelMinutes) || 10 }); }
@@ -385,11 +398,20 @@ async function start(){
   showLogin();
 }
 async function doInit(){
+  const c = cacheGet('init');
+  if (c && c.user) {   // сразу главный экран из памяти телефона; дата «сегодня» — по часам телефона (Ташкент), не вчерашняя из памяти
+    S.ref = Object.assign({}, c, { today: todayTash() }); S.user = c.user; showHome();
+    api('init', null, null, true).then(d => {
+      S.ref = d; S.user = d.user; cachePut('init', d); store('user', d.user.name);
+      if (rerender === showHome && idle()) showHome();
+    }).catch(e => { bgBadErr(e); });
+    return;
+  }
   const d = await api('init');
-  S.ref = d; S.user = d.user; store('user', d.user.name); store('pin', S.pin || null);
+  S.ref = d; S.user = d.user; store('user', d.user.name); store('pin', S.pin || null); cachePut('init', d);
   showHome();
 }
-function logout(){ S.user = null; S.pin = ''; S.ref = null; store('user', null); store('pin', null); }
+function logout(){ S.user = null; S.pin = ''; S.ref = null; store('user', null); store('pin', null); cacheClear(); }
 
 async function showLogin(){
   let users;
@@ -824,10 +846,19 @@ function showSaved(dup){
    ИСТОРИЯ
    ========================================================== */
 async function showHistory(){
+  const key = 'his_' + JSON.stringify(S.histFilter || {}), c = cacheGet(key);
+  if (c) {   // сразу сохранённая история, свежая — в фоне
+    S.hist = c; S.confirmCancel = null; renderHistory();
+    api('history', { filter: S.histFilter }, null, true).then(data => {
+      cachePut(key, data);
+      if (rerender === renderHistory && key === 'his_' + JSON.stringify(S.histFilter || {}) && idle() && !S.confirmCancel) { S.hist = data; S.keepScroll = window.scrollY; renderHistory(); }
+    }).catch(e => { bgBadErr(e); });
+    return;
+  }
   let data;
   try { data = await api('history', { filter: S.histFilter }); }
   catch (e) { return showError(e.code, showHistory, showHome); }
-  S.hist = data; S.confirmCancel = null;
+  S.hist = data; S.confirmCancel = null; cachePut(key, data);
   renderHistory();
 }
 function renderHistory(){
@@ -916,8 +947,9 @@ function periodDates(p){
    ОСТАТОК СРЕДСТВ (видят все)
    ========================================================== */
 async function showBalance(){
-  let b;
-  try { b = await api('balance'); } catch (e) { return showError(e.code, showBalance, showHome); }
+  let b = cacheGet('bal'), fresh = !b;
+  if (fresh) { try { b = await api('balance'); cachePut('bal', b); } catch (e) { return showError(e.code, showBalance, showHome); } }
+  else api('balance', null, null, true).then(nb => { cachePut('bal', nb); if (rerender === draw && idle()) { b = nb; S.keepScroll = window.scrollY; draw(); } }).catch(e => { bgBadErr(e); });
   const draw = () => {
     rerender = draw;
     screen(t('balance'), `
