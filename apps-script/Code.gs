@@ -659,7 +659,22 @@ function balance_() {
     if (o.date > last) last = o.date;
   });
   const items = order.map(k => map[k]);
-  return { items: items, total: items.reduce((a, x) => a + x.sum, 0), lastDate: last, today: today_() };
+  return { items: items, total: items.reduce((a, x) => a + x.sum, 0), lastDate: last, today: today_(), kzt: kztBalance_() };
+}
+
+// Касса в тенге (с 08.12.2026): оплаты продаж в Казахстане пишет бот продаж на лист «Касса KZT» (не «Операции»),
+// чтобы тенге не складывались с сумами — ни в остатке, ни в отчётах. Здесь только показываем итог отдельной строкой.
+function kztBalance_() {
+  const sh = SpreadsheetApp.getActive().getSheetByName('Касса KZT');
+  if (!sh || sh.getLastRow() < 2) return null;
+  let sum = 0, n = 0;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 9).getValues().forEach(r => {
+    if (!r[0] || String(r[8]).trim() === STATUS_CANCELLED) return;
+    const v = Math.round(Number(r[3])) || 0;
+    if (String(r[2]).trim() === 'Расход') sum -= v; else sum += v;
+    n++;
+  });
+  return { sum: sum, count: n };
 }
 
 
