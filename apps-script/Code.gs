@@ -297,7 +297,9 @@ function doPost(e) {
       case 'cancel':  data = cancel_(user, req.id); break;
       case 'edit':    data = editOp_(user, req.id, req.op); break;
       case 'report':  data = report_(user, req.from, req.to); break;
-      case 'balance': data = balance_(); break;
+      case 'balance': data = balance_(user); break;
+      case 'kztAdd':  data = kztAdd_(user, req.op); break;      // расход в тенге (с 10.12.2026)
+      case 'kztCancel': data = kztCancel_(user, req.id); break;
       default: throw new Error('ERR_DATA');
     }
     return out_({ ok: true, data: data });
@@ -645,7 +647,7 @@ function cancel_(user, id) {
 // По каждой кассе: начальный остаток (Справочники, колонка L)
 // + доходы и вложения − расходы; перевод уменьшает кассу «откуда» и увеличивает «куда».
 // Отменённые записи не считаются. Видят все пользователи.
-function balance_() {
+function balance_(user) {
   const ref = readRef_();
   const map = {}, order = [];
   const box = (ru) => { if (!map[ru]) { const p = ref.pays.find(x => x.ru === ru); map[ru] = { ru: ru, uz: p ? p.uz : ru, start: p ? p.start : 0, sum: p ? p.start : 0 }; order.push(ru); } return map[ru]; };
@@ -659,7 +661,7 @@ function balance_() {
     if (o.date > last) last = o.date;
   });
   const items = order.map(k => map[k]);
-  return { items: items, total: items.reduce((a, x) => a + x.sum, 0), lastDate: last, today: today_(), kzt: kztBalance_() };
+  return { items: items, total: items.reduce((a, x) => a + x.sum, 0), lastDate: last, today: today_(), kzt: kztBalance_(), kztOps: kztList_(user), kztCats: KZT_CATS };
 }
 
 // Касса в тенге (с 08.12.2026): оплаты продаж в Казахстане пишет бот продаж на лист «Касса KZT» (не «Операции»),
@@ -675,6 +677,92 @@ function kztBalance_() {
     n++;
   });
   return { sum: sum, count: n };
+}
+
+
+// ===================== КАССА В ТЕНГЕ: РАСХОДЫ (с 10.12.2026) =====================
+// Сотрудники записывают расходы в тенге (Казахстан) прямо в «Касса KZT»: в сумы, отчёты и прибыль не входят.
+// Колонки листа: ID, Дата, Тип, Сумма ₸, Способ (у расхода — статья), Контрагент, Комментарий (что за расход), Кто, Статус, Время записи.
+// Отмена — как у обычных записей: сотрудник — свою CANCEL_MINUTES минут, руководитель — любую; строка не удаляется.
+// Оплаты из бота продаж (ID kz-pay-…) здесь не отменяются — они снимаются в боте/таблице заказов.
+const KZT_SHEET = 'Касса KZT';
+const KZT_HEADERS = ['ID', 'Дата', 'Тип', 'Сумма ₸', 'Способ', 'Контрагент', 'Комментарий', 'Кто', 'Статус', 'Время записи'];
+const KZT_CATS = ['Доставка / транспорт', 'Таможня, документы', 'Склад в Шымкенте (аренда, грузчики)', 'Передано в Узбекистан / инкассация'];
+const KZT_MAX = 1000000000;   // 1 млрд ₸ — больше не принимаем (лишние нули)
+
+function kztSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(KZT_SHEET);
+  if (!sh) { sh = ss.insertSheet(KZT_SHEET); sh.appendRow(KZT_HEADERS); sh.setFrozenRows(1); }
+  if (String(sh.getRange(1, 10).getValue()) === '') sh.getRange(1, 10).setValue('Время записи');
+  return sh;
+}
+
+function kztRows_() {
+  const sh = SpreadsheetApp.getActive().getSheetByName(KZT_SHEET);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 10).getValues().map((r, i) => ({
+    row: i + 2, id: String(r[0]), date: r[1] instanceof Date ? Utilities.formatDate(r[1], TIMEZONE, 'yyyy-MM-dd') : String(r[1]).replace(/^'/, '').slice(0, 10),
+    type: String(r[2]).trim(), sum: Math.round(Number(r[3])) || 0, cat: String(r[4]), party: String(r[5]), comment: String(r[6]),
+    who: String(r[7]), status: String(r[8]).trim(), created: r[9] instanceof Date ? r[9].getTime() : 0
+  })).filter(o => o.id);
+}
+
+function kztCanCancel_(user, o, now) {
+  if (o.status === STATUS_CANCELLED || o.type !== 'Расход' || o.id.indexOf('kz-pay-') === 0) return false;
+  if (user.role === 'boss') return true;
+  return o.who === user.name && o.created && now - o.created <= CANCEL_MINUTES * 60000;
+}
+
+function kztList_(user) {
+  const now = Date.now();
+  return kztRows_().slice(-20).reverse().map(o => ({ id: o.id, date: o.date, type: o.type, sum: o.sum,
+    cat: o.cat, party: o.party, comment: o.comment, who: o.who, cancelled: o.status === STATUS_CANCELLED,
+    canCancel: !!user && kztCanCancel_(user, o, now) }));
+}
+
+function kztAdd_(user, op) {
+  if (!op) throw new Error('ERR_DATA');
+  const id = String(op.id || '').trim();
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(id)) throw new Error('ERR_DATA');
+  const amount = Math.round(Number(op.amount));
+  if (!isFinite(amount) || amount <= 0) throw new Error('ERR_AMOUNT');
+  if (amount > KZT_MAX) throw new Error('ERR_AMOUNT_BIG');
+  const cat = String(op.cat || '');
+  if (KZT_CATS.indexOf(cat) < 0) throw new Error('ERR_ARTICLE');
+  const name = safeText_(op.name, 200);
+  if (!name) throw new Error('ERR_NAME');
+  const date = String(op.date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('ERR_DATE');
+  if (date > today_()) throw new Error('ERR_DATE_FUTURE');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = kztSheet_();
+    if (kztRows_().some(o => o.id === id)) return { id: id, duplicate: true };
+    sh.appendRow([id, "'" + date, 'Расход', amount, cat, '', name, user.name, '', new Date()]);
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  return { id: id, duplicate: false };
+}
+
+function kztCancel_(user, id) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const o = kztRows_().find(x => x.id === String(id));
+    if (!o) throw new Error('ERR_NOT_FOUND');
+    if (o.status === STATUS_CANCELLED) return { id: o.id };
+    if (o.type !== 'Расход' || o.id.indexOf('kz-pay-') === 0) throw new Error('ERR_ROLE');
+    if (user.role !== 'boss' && o.who !== user.name) throw new Error('ERR_ROLE');
+    if (!kztCanCancel_(user, o, Date.now())) throw new Error('ERR_CANCEL_TIME');
+    kztSheet_().getRange(o.row, 9).setValue(STATUS_CANCELLED);
+    return { id: o.id };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 
